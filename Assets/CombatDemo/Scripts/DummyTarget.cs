@@ -1,3 +1,4 @@
+// Displays hit reactions and resets the target.
 using UnityEngine;
 
 public class DummyTarget : MonoBehaviour

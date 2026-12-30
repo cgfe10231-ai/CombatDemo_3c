@@ -1,3 +1,4 @@
+// Stores attack parameters.
 using UnityEngine;
 
 [CreateAssetMenu(menuName = "CombatDemo/Attack Data", fileName = "ATK_")]

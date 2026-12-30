@@ -1,3 +1,4 @@
+// Follows the player.
 using UnityEngine;
 
 public class CameraFollow : MonoBehaviour
