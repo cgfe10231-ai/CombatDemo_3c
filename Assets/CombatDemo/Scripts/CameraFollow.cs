@@ -1,3 +1,4 @@
+// Follows player translation while preserving the authored third-person framing.
 using UnityEngine;
 
 public class CameraFollow : MonoBehaviour
@@ -8,12 +9,8 @@ public class CameraFollow : MonoBehaviour
 
     private void LateUpdate()
     {
-        if (target == null) return;
-        Vector3 desiredPos = target.position + offset;
-        transform.position = Vector3.Lerp(
-            transform.position,
-            desiredPos,
-            1f - Mathf.Exp(-smoothSpeed * Time.unscaledDeltaTime)
-        );
+        if (!target) return;
+        float weight = 1f - Mathf.Exp(-smoothSpeed * Time.unscaledDeltaTime);
+        transform.position = Vector3.Lerp(transform.position, target.position + offset, weight);
     }
 }

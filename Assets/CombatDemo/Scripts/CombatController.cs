@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+// Schedules combat states and owns scene configuration.
 using UnityEngine;
 
 [RequireComponent(typeof(CharacterController))]
@@ -18,342 +18,299 @@ public class CombatController : MonoBehaviour
 
     [Header("闪避参数")]
     [SerializeField] private float dodgeDuration = 0.30f;
-    [SerializeField] private float dodgePeakSpeed = 12.5f;
+    [SerializeField] private float dodgePeakSpeed = 20f;
     [SerializeField] private AnimationCurve dodgeCurve = AnimationCurve.EaseInOut(0f, 1f, 1f, 0f);
 
     [Header("检测与视觉反馈")]
     [SerializeField] private LayerMask enemyLayer;
-    [SerializeField] private Transform weaponPivot; // 可选：白盒阶段旋转一下示意挥砍
+    [SerializeField] private Transform weaponPivot;
     [SerializeField] private DummyTarget[] resetTargets;
     [SerializeField] private bool showDebugHUD = true;
+    [Header("轻击 · 左键 / 左拳（秒）")]
+    [SerializeField, Min(0)] private float lightStartup = 0.117f;
+    [SerializeField, Min(0)] private float lightRecovery = 0.20f;
+    [Header("重击 · 右键 / 右拳（秒）")]
+    [SerializeField, Min(0)] private float heavyStartup = 0.126f;
+    [SerializeField, Min(0)] private float heavyRecovery = 0.228f;
+    [SerializeField, Range(0f, 1f), InspectorName("出拳时移动速度比例")] private float attackMoveScale = 0.8f;
+    [Header("连招")]
+    [SerializeField, Min(0)] private float comboGrace = 0.28f;
+    [SerializeField, Min(1), InspectorName("高伤慢速招式 · 前后摇倍率")] private float slowMultiplier = 1.5f;
+    [SerializeField] private DummyTarget boss;
+    [SerializeField, InspectorName("Boss 血条显示距离（米）"), Min(0.1f)] private float encounterRadius = 5f;
+    public bool InEncounter => boss && boss.Health > 0f &&
+        (boss.transform.position - transform.position).sqrMagnitude <= encounterRadius * encounterRadius;
+    [Header("出拳瞄准")]
+    [SerializeField, Range(0f, 180f)] private float aimCone = 120f;
+    [SerializeField, Range(0f, 30f)] private float assistAngle = 12f;
+    [SerializeField, Min(0f)] private float assistDistance = 2.5f;
+    private bool pendingStopTurn;
+    private MoveSequence sequence;
+    private AttackData strike;
+    private float lastEnd = float.NegativeInfinity;
 
-    private CharacterController cc;
     private FighterState state = FighterState.Idle;
     private AttackData currentAttack;
     private int comboIndex = -1;
     private float stateTimer = 0f;
-    private float verticalVel = 0f;
-
-    // 必须用 Time.unscaledTime 记录输入时间戳，防止顿帧期间吞键
-    private float lastAttackPressTime = -99f;
-    private float lastDodgePressTime = -99f;
     private string lastTriggerNote = "None";
-
-    // 单次挥砍去重集合 & 非分配缓存
-    private readonly HashSet<Collider> hitThisSwing = new HashSet<Collider>();
-    private readonly Collider[] overlapBuffer = new Collider[16];
-
-    private Vector3 dodgeDir = Vector3.forward;
-    private Vector3 spawnPos;
-    private Quaternion spawnRot;
-
+    private readonly CombatInput input = new CombatInput();
+    private readonly HitDetection hits = new HitDetection();
+    private readonly DodgeController dodge = new DodgeController();
+    private CharacterMotor motor;
+    private DemoReset reset;
+    private WeaponVisual visual;
     private float CurrentBufferWindow => useTunedMode ? tunedBufferWindow : 0f;
     private AttackData[] ActiveCombo => useTunedMode ? tunedCombo : rawCombo;
 
-    private void Awake()
+    private Transform strikeBone;
+    private bool IsKick => state == FighterState.Attack && sequence.Name == "高位踢颅";
+
+    private void OnEnable()
     {
-        cc = GetComponent<CharacterController>();
-        spawnPos = transform.position;
-        spawnRot = transform.rotation;
+        sequence = new MoveSequence(Resources.Load<TextAsset>("MoveList"));
+        if (!strike) strike = ScriptableObject.CreateInstance<AttackData>();
+        ForceReturnToIdle();
+        input.ClearAttack();
+        input.ClearDodge();
+        if (!boss && resetTargets != null && resetTargets.Length > 0) boss = resetTargets[0];
+        
+        motor = new CharacterMotor(GetComponent<CharacterController>());
+        if (boss)
+        {
+            boss.Track(this);
+            motor.BindOpponent(boss);
+        }
+        reset = new DemoReset(transform);
+        visual = new WeaponVisual(FighterView.Player(transform, weaponPivot));
     }
 
     private void Update()
     {
         // 热键：F1 切换 Raw/Tuned，R 键一键重置位置和木桩（录视频神器）
-        if (Input.GetKeyDown(KeyCode.F1))
+        HitFeedback feedback = HitFeedback.Instance;
+        if ((input.SwitchMode || input.Reset) && feedback) feedback.ReleaseStop();
+        if (input.SwitchMode)
         {
+            input.ClearAttack();
+            input.ClearDodge();
+            sequence.Clear();
             useTunedMode = !useTunedMode;
             ForceReturnToIdle();
             lastTriggerNote = useTunedMode ? "Switched -> TUNED" : "Switched -> RAW";
         }
-        if (Input.GetKeyDown(KeyCode.R))
+        if (input.Reset)
         {
             ResetDemoScene();
         }
 
-        // 记录原始按键时间戳
-        if (Input.GetMouseButtonDown(0))
-            lastAttackPressTime = Time.unscaledTime;
-        if (Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.LeftShift))
-            lastDodgePressTime = Time.unscaledTime;
-
-        Vector3 moveInput = ReadMoveInput();
+        Vector3 moveInput = input.ReadMoveInput();
+        if (feedback && feedback.Frozen)
+        {
+            if (input.TurnRequested) pendingStopTurn = true;
+            if (feedback.AcceptsInput) input.Sample(true);
+            return;
+        }
+        if (pendingStopTurn && state == FighterState.Attack && moveInput.sqrMagnitude > .01f)
+            motor.Face(moveInput);
+        pendingStopTurn = false;
+        input.Sample();
+        if (input.TurnRequested && state == FighterState.Attack) motor.Face(moveInput);
         Vector3 horizontalMotion = Vector3.zero;
 
+        bool advancingAttack = state == FighterState.Attack;
         switch (state)
         {
             case FighterState.Idle:
                 horizontalMotion = UpdateIdle(moveInput);
                 break;
             case FighterState.Attack:
-                horizontalMotion = UpdateAttack(moveInput);
+                horizontalMotion = moveInput * (moveSpeed * attackMoveScale);
+                motor.Move(horizontalMotion, gravity);
+                UpdateAttack(moveInput, horizontalMotion.magnitude);
                 break;
             case FighterState.Dodge:
-                horizontalMotion = UpdateDodge();
+                horizontalMotion = UpdateDodge(moveInput);
                 break;
         }
-
-        // 简易重力
-        if (cc.isGrounded && verticalVel < 0f) verticalVel = -2f;
-        verticalVel += gravity * Time.deltaTime;
-        horizontalMotion.y = verticalVel;
-
-        cc.Move(horizontalMotion * Time.deltaTime);
+        if (!advancingAttack) motor.Move(horizontalMotion, gravity);
+        visual.Pose(state, stateTimer, currentAttack, comboIndex, horizontalMotion.magnitude, IsKick, dodgeDuration);
     }
-
-    private Vector3 ReadMoveInput()
-    {
-        float h = Input.GetAxisRaw("Horizontal");
-        float v = Input.GetAxisRaw("Vertical");
-        Vector3 dir = new Vector3(h, 0f, v);
-        if (dir.sqrMagnitude > 1f) dir.Normalize();
-        return dir;
-    }
-
-    private bool HasBufferedInput(float pressTime)
-    {
-        float window = CurrentBufferWindow;
-        if (window <= 0f)
-        {
-            // RAW 模式无缓冲，仅当帧有效
-            return Mathf.Abs(Time.unscaledTime - pressTime) < 0.001f;
-        }
-        return (Time.unscaledTime - pressTime) <= window;
-    }
-
     private Vector3 UpdateIdle(Vector3 moveInput)
     {
         // 闪避优先级高于攻击
-        if (HasBufferedInput(lastDodgePressTime))
+        if (input.HasDodge(CurrentBufferWindow))
         {
-            lastDodgePressTime = -99f;
+            input.ClearDodge();
+            input.ClearAttack();
             StartDodge(moveInput);
-            return Vector3.zero;
+            return UpdateDodge(moveInput);
         }
-        if (HasBufferedInput(lastAttackPressTime))
+        if (input.HasAttack(CurrentBufferWindow))
         {
-            lastAttackPressTime = -99f;
-            StartAttack(0, moveInput);
-            return Vector3.zero;
+            if (Time.time - lastEnd > comboGrace) sequence.Clear();
+            StartBufferedAttack(moveInput);
+            return moveInput * (moveSpeed * attackMoveScale);
         }
 
-        if (moveInput.sqrMagnitude > 0.01f)
-        {
-            Quaternion targetRot = Quaternion.LookRotation(moveInput, Vector3.up);
-            transform.rotation = Quaternion.Slerp(transform.rotation, targetRot, 1f - Mathf.Exp(-14f * Time.deltaTime));
-        }
-
-        if (weaponPivot != null)
-            weaponPivot.localRotation = Quaternion.Slerp(weaponPivot.localRotation, Quaternion.identity, 1f - Mathf.Exp(-12f * Time.deltaTime));
-
+        motor.Turn(moveInput);
         return moveInput * moveSpeed;
     }
 
-    private void StartAttack(int nextIndex, Vector3 moveInput)
+    private void StartBufferedAttack(Vector3 moveInput)
+    {
+        bool heavy = input.ConsumeHeavy(out Vector3 cursor, out int clickDirectionVersion);
+        bool keyboardWins = input.TurnRequested || clickDirectionVersion != input.DirectionVersion;
+        if (keyboardWins && moveInput.sqrMagnitude > .01f) motor.Face(moveInput);
+        StartAttack(heavy, cursor, !keyboardWins);
+    }
+
+    private void StartAttack(bool heavy, Vector3 cursor, bool useCursor)
     {
         AttackData[] combo = ActiveCombo;
         if (combo == null || combo.Length == 0) return;
 
-        comboIndex = Mathf.Clamp(nextIndex, 0, combo.Length - 1);
-        currentAttack = combo[comboIndex];
+        comboIndex = heavy ? AttackController.HeavyIndex : 0;
+        if (comboIndex >= combo.Length || !combo[comboIndex]) return;
+        sequence.Advance(heavy);
+        var source = combo[comboIndex];
+        strike.Configure(source, combo[0], heavy ? heavyStartup : lightStartup, heavy ? heavyRecovery : lightRecovery,
+            sequence.Name == "高伤慢速" ? slowMultiplier : 1f);
+        currentAttack = strike;
+        lastTriggerNote = sequence.Keys + " " + sequence.Name;
         state = FighterState.Attack;
+        strikeBone = visual.StrikeBone(heavy, IsKick);
+        if (IsKick)
+        {
+            strike.hitboxLocalOffset = new Vector3(0f, 0f, .08f);
+            strike.hitboxFullSize = new Vector3(.22f, .23f, .36f);
+        }
         stateTimer = 0f;
-        hitThisSwing.Clear();
+        hits.Clear();
 
-        if (moveInput.sqrMagnitude > 0.01f)
-            transform.rotation = Quaternion.LookRotation(moveInput, Vector3.up);
+        if (useCursor) AimStrike(cursor);
     }
 
-    private Vector3 UpdateAttack(Vector3 moveInput)
+    private void AimStrike(Vector3 cursor)
     {
+        Camera camera = Camera.main;
+        if (!camera || !camera.pixelRect.Contains(cursor)) return;
+        Vector3 origin = transform.position + Vector3.up;
+        Ray ray = camera.ScreenPointToRay(cursor);
+        if (!new Plane(Vector3.up, origin).Raycast(ray, out float distance)) return;
+        Vector3 aim = ray.GetPoint(distance) - origin;
+        aim.y = 0f;
+        if (aim.sqrMagnitude < .0001f || Vector3.Angle(transform.forward, aim) > aimCone * .5f) return;
+
+        if (boss && boss.Health > 0f)
+        {
+            Vector3 toward = Vector3.ProjectOnPlane(boss.transform.position - transform.position, Vector3.up);
+            if (toward.sqrMagnitude > .0001f && toward.sqrMagnitude <= assistDistance * assistDistance &&
+                Vector3.Angle(transform.forward, toward) <= aimCone * .5f &&
+                Vector3.Angle(aim, toward) <= assistAngle)
+                aim = Vector3.Slerp(aim.normalized, toward.normalized, .5f);
+        }
+        motor.Face(aim);
+    }
+
+    private void UpdateAttack(Vector3 moveInput, float speed)
+    {
+        float previousTime = stateTimer;
         stateTimer += Time.deltaTime;
-
-        // 1. 判定阶段（Active Window）
-        float activeStart = currentAttack.startupDuration;
-        float activeEnd = activeStart + currentAttack.activeDuration;
-        if (stateTimer >= activeStart && stateTimer <= activeEnd)
+        float activeEnd = currentAttack.startupDuration + currentAttack.activeDuration;
+        if (stateTimer >= currentAttack.startupDuration && previousTime <= activeEnd)
         {
-            PerformHitCheck();
+            visual.Pose(state, Mathf.Min(stateTimer, activeEnd), currentAttack, comboIndex, speed, IsKick, dodgeDuration, false);
+            Physics.SyncTransforms();
+            hits.Check(strikeBone, transform.position, currentAttack, enemyLayer, comboIndex == 0, sequence);
+            if (HitFeedback.Instance && HitFeedback.Instance.Frozen) return;
         }
-
-        // 白盒简易挥砍示意（左右交替扫动，接入真实 Animator 后可删除这段）
-        if (weaponPivot != null)
-        {
-            float p = Mathf.Clamp01(stateTimer / Mathf.Max(currentAttack.TotalDuration, 0.01f));
-            float side = (comboIndex % 2 == 0) ? 1f : -1f;
-            float yaw = Mathf.Lerp(-75f * side, 75f * side, p);
-            weaponPivot.localRotation = Quaternion.Euler(0f, yaw, 0f);
-        }
-
         // 2. 闪避 Cancel 窗口（优先级高于派生连击）
-        if (stateTimer >= currentAttack.dodgeCancelStart && HasBufferedInput(lastDodgePressTime))
+        if (sequence.Interruptible && AttackController.CanDodge(currentAttack, stateTimer) && input.HasDodge(CurrentBufferWindow))
         {
-            lastDodgePressTime = -99f;
-            lastAttackPressTime = -99f;
+            input.ClearDodge();
+            input.ClearAttack();
             lastTriggerNote = $"Dodge Cancel @ {stateTimer:F2}s";
             StartDodge(moveInput);
-            return Vector3.zero;
+            return;
         }
 
         // 3. 下一段连击派生 Cancel 窗口
-        bool hasNext = (comboIndex + 1) < ActiveCombo.Length;
-        if (hasNext && stateTimer >= currentAttack.comboCancelStart && HasBufferedInput(lastAttackPressTime))
+
+        if (input.HasAttack(CurrentBufferWindow) &&
+            sequence.Keys.Length < 5 && stateTimer >= currentAttack.comboCancelStart)
         {
-            lastAttackPressTime = -99f;
-            lastTriggerNote = $"Combo {comboIndex + 1}->{comboIndex + 2} (Buffered)";
-            StartAttack(comboIndex + 1, moveInput);
-            return Vector3.zero;
+            StartBufferedAttack(moveInput);
+            return;
         }
 
         // 4. 攻击自然结束
         if (stateTimer >= currentAttack.TotalDuration)
         {
+            lastEnd = Time.time;
             ForceReturnToIdle();
-            return Vector3.zero;
+            return;
         }
 
-        // 5. 攻击位移冲量平滑衰减
-        if (stateTimer <= currentAttack.impulseDuration && currentAttack.impulseDuration > 0f)
-        {
-            float t = Mathf.Clamp01(stateTimer / currentAttack.impulseDuration);
-            float speed = currentAttack.forwardSpeed * currentAttack.impulseCurve.Evaluate(t);
-            return transform.forward * speed;
-        }
-
-        return Vector3.zero;
     }
-
     private void StartDodge(Vector3 moveInput)
     {
         // 离开攻击状态时立刻清理命中缓存，防止残留判定
-        hitThisSwing.Clear();
+        hits.Clear();
         currentAttack = null;
         comboIndex = -1;
 
+        sequence.Clear();
         state = FighterState.Dodge;
         stateTimer = 0f;
-        dodgeDir = moveInput.sqrMagnitude > 0.01f ? moveInput : transform.forward;
-        transform.rotation = Quaternion.LookRotation(dodgeDir, Vector3.up);
+        motor.Face(dodge.Begin(moveInput, transform));
     }
 
-    private Vector3 UpdateDodge()
+    private Vector3 UpdateDodge(Vector3 moveInput)
     {
+        if (input.HasAttack(CurrentBufferWindow))
+        {
+            StartBufferedAttack(moveInput);
+            return moveInput * (moveSpeed * attackMoveScale);
+        }
+        float previous = stateTimer;
         stateTimer += Time.deltaTime;
+        float dt = Time.deltaTime;
+        float covered = Mathf.Min(stateTimer, dodgeDuration) - previous;
+        Vector3 velocity = dt > 0f && covered > 0f
+            ? dodge.Velocity(previous + covered * 0.5f, dodgeDuration, dodgePeakSpeed, dodgeCurve) * (covered / dt)
+            : Vector3.zero;
         if (stateTimer >= dodgeDuration)
         {
             ForceReturnToIdle();
-            return Vector3.zero;
         }
-        float t = Mathf.Clamp01(stateTimer / Mathf.Max(dodgeDuration, 0.01f));
-        return dodgeDir * (dodgePeakSpeed * dodgeCurve.Evaluate(t));
+        return velocity;
     }
-
-    private void PerformHitCheck()
-    {
-        Vector3 center = transform.TransformPoint(currentAttack.hitboxLocalOffset);
-        // 注意：OverlapBox 第二个参数是半尺寸（halfExtents），必须 * 0.5f
-        int count = Physics.OverlapBoxNonAlloc(
-            center,
-            currentAttack.hitboxFullSize * 0.5f,
-            overlapBuffer,
-            transform.rotation,
-            enemyLayer
-        );
-
-        bool hitNewTarget = false;
-        for (int i = 0; i < count; i++)
-        {
-            Collider col = overlapBuffer[i];
-            if (col == null || hitThisSwing.Contains(col)) continue;
-
-            hitThisSwing.Add(col);
-            hitNewTarget = true;
-
-            DummyTarget dummy = col.GetComponentInParent<DummyTarget>();
-            if (dummy != null)
-            {
-                dummy.OnHit(transform.position, currentAttack.damage, currentAttack.knockbackTiltAngle);
-            }
-        }
-
-        if (hitNewTarget && HitFeedback.Instance != null)
-        {
-            HitFeedback.Instance.TriggerHitStop(currentAttack.hitStopDuration);
-            HitFeedback.Instance.TriggerShake(currentAttack.shakeAmplitude, currentAttack.shakeDuration);
-        }
-    }
-
     private void ForceReturnToIdle()
     {
         state = FighterState.Idle;
         currentAttack = null;
         comboIndex = -1;
         stateTimer = 0f;
-        hitThisSwing.Clear();
+        hits.Clear();
     }
 
     private void ResetDemoScene()
     {
         ForceReturnToIdle();
-        cc.enabled = false;
-        transform.SetPositionAndRotation(spawnPos, spawnRot);
-        cc.enabled = true;
-        verticalVel = 0f;
-        lastAttackPressTime = -99f;
-        lastDodgePressTime = -99f;
+        sequence.Clear();
+        reset.Restore(motor, resetTargets);
+        if (boss) motor.BindOpponent(boss);
+        input.ClearAttack();
+        input.ClearDodge();
         lastTriggerNote = "Scene Reset";
-        if (resetTargets != null)
-        {
-            foreach (var d in resetTargets)
-                if (d != null) d.ResetDummy();
-        }
     }
-
-    private void OnDrawGizmos()
-    {
-        if (!Application.isPlaying || state != FighterState.Attack || currentAttack == null) return;
-
-        float activeStart = currentAttack.startupDuration;
-        float activeEnd = activeStart + currentAttack.activeDuration;
-
-        if (stateTimer < activeStart) Gizmos.color = new Color(1f, 0.9f, 0.2f, 0.35f);       // 前摇：黄
-        else if (stateTimer <= activeEnd) Gizmos.color = new Color(1f, 0.15f, 0.15f, 0.5f);  // 判定：红
-        else Gizmos.color = new Color(0.2f, 0.85f, 1f, 0.3f);                                // 后摇：青
-
-        Gizmos.matrix = Matrix4x4.TRS(
-            transform.TransformPoint(currentAttack.hitboxLocalOffset),
-            transform.rotation,
-            Vector3.one
-        );
-        Gizmos.DrawCube(Vector3.zero, currentAttack.hitboxFullSize);
-        Gizmos.DrawWireCube(Vector3.zero, currentAttack.hitboxFullSize);
-    }
-
+    private void OnDestroy() { if (strike) Destroy(strike); }
     private void OnGUI()
     {
-        if (!showDebugHUD) return;
-        GUIStyle boxStyle = new GUIStyle(GUI.skin.box) { fontSize = 15, alignment = TextAnchor.UpperLeft };
-        string phase = "—";
-        string cancelFlag = "—";
-
-        if (state == FighterState.Attack && currentAttack != null)
-        {
-            if (stateTimer < currentAttack.startupDuration) phase = "Startup (前摇)";
-            else if (stateTimer <= currentAttack.startupDuration + currentAttack.activeDuration) phase = "ACTIVE (判定中)";
-            else phase = "Recovery (后摇)";
-
-            cancelFlag = $"Combo:{(stateTimer >= currentAttack.comboCancelStart ? "ON" : "OFF")} | Dodge:{(stateTimer >= currentAttack.dodgeCancelStart ? "ON" : "OFF")}";
-        }
-
-        string modeLabel = useTunedMode ? "TUNED (调优后)" : "RAW (调优前)";
-        string info =
-            $"[F1] Mode: {modeLabel}    [R] Reset\n" +
-            $"State: {state}  |  Atk: {(currentAttack != null ? currentAttack.attackName : "None")}\n" +
-            $"Phase: {phase}  ({stateTimer:F2}s)\n" +
-            $"Cancel: {cancelFlag}\n" +
-            $"Buffer Window: {CurrentBufferWindow:F2}s\n" +
-            $"Last Event: {lastTriggerNote}";
-
-        GUI.Box(new Rect(18, Screen.height - 158, 430, 140), info, boxStyle);
+        if (sequence != null) MoveListHUD.Draw(sequence.Display);
+        if (InEncounter) BossBar.Draw(boss);
+        CombatDebugHUD.Draw(showDebugHUD, state, currentAttack, stateTimer, useTunedMode, CurrentBufferWindow, lastTriggerNote, sequence.Interruptible, sequence.Keys.Length < 5);
     }
+    private void OnDrawGizmos() => CombatDebugGizmos.Draw(strikeBone, state, currentAttack, stateTimer);
 }

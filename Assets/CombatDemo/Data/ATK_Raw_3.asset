@@ -44,9 +44,9 @@ MonoBehaviour:
     m_PreInfinity: 2
     m_PostInfinity: 2
     m_RotationOrder: 4
-  hitboxLocalOffset: {x: 0, y: 1, z: 1.25}
-  hitboxFullSize: {x: 1.5, y: 1.2, z: 1.9}
-  hitStopDuration: 0
+  hitboxLocalOffset: {x: 0, y: -0.07, z: 0}
+  hitboxFullSize: {x: 0.34, y: 0.36, z: 0.32}
+  hitStopDuration: 0.05
   shakeAmplitude: 0
   shakeDuration: 0
   knockbackTiltAngle: 0
