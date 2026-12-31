@@ -1,3 +1,4 @@
+// Displays hit reactions and resets the target.
 using UnityEngine;
 
 public class DummyTarget : MonoBehaviour
@@ -10,9 +11,48 @@ public class DummyTarget : MonoBehaviour
     // Built-in Standard 材质用 "_Color"，URP Lit 材质改为 "_BaseColor"
     [SerializeField] private string colorPropertyName = "_Color";
 
+    [Header("生命与护甲")]
+    [SerializeField, Min(1)] private float maxHealth = 500f;
+    [SerializeField, Min(0)] private float maxArmor = 100f;
+    [SerializeField, Range(0,1)] private float chipRatio = 0.1f;
+    [SerializeField, Min(1)] private float armorBreak = 100f;
+    [Header("五击效果")]
+    [SerializeField, Min(1)] private float strongDamageMultiplier = 2f;
+    [SerializeField, Min(1)] private int markLayers = 5;
+    [SerializeField, Min(0)] private float markDamage = 7f;
+    [SerializeField, Min(0)] private float launchHeight = 0.8f;
+    [Header("横移")]
+    [SerializeField, Min(0)] private float patrolRadius = 0.5f;
+    [SerializeField, Min(0)] private float patrolSpeed = 0.7f;
+    public float Health { get; private set; }
+    public float Armor { get; private set; }
+    public int Stacks { get; private set; }
+    public float MaxHealth => maxHealth;
+    public float MaxArmor => maxArmor;
+    [Header("倒地消失")]
+    [SerializeField, Min(.05f)] private float fallDuration = .32f;
+    [SerializeField, Min(.05f)] private float fadeDuration = 1.1f;
+    private readonly DamageNumbers numbers = new DamageNumbers();
+    private void OnGUI() => numbers.Draw();
+    private float deathTime;
+    private Quaternion fallStart, fallEnd;
+    private float fallStartY;
+    private CapsuleCollider hurtBody;
+    private DefeatFade fade;
+    private CombatController opponent;
+    private float airTime;
+    private Quaternion facing;
+    public void Track(CombatController player) => opponent = player;
+    private WeaponVisual visual;
     private MaterialPropertyBlock mpb;
     private int colorPropId;
-    private Color originalColor = new Color(0.85f, 0.35f, 0.35f);
+    private Renderer[] armor;
+    [SerializeField, InspectorName("受击回正时间（秒）"), Min(.01f)] private float recoilDuration = .18f;
+    [SerializeField, InspectorName("轻击受击角度"), Range(0f, 50f)] private float lightRecoil = 12f;
+    [SerializeField, InspectorName("重击受击角度"), Range(0f, 50f)] private float heavyRecoil = 26f;
+    [SerializeField, InspectorName("高踢受击角度"), Range(0f, 60f)] private float kickRecoil = 38f;
+    private Vector3 recoilDirection;
+    private float recoilAngle, recoilRemaining;
     private float flashTimer = 0f;
 
     private Quaternion initialLocalRot;
@@ -20,60 +60,169 @@ public class DummyTarget : MonoBehaviour
 
     private void Awake()
     {
-        if (bodyRenderer == null) bodyRenderer = GetComponentInChildren<Renderer>();
-        mpb = new MaterialPropertyBlock();
-        colorPropId = Shader.PropertyToID(colorPropertyName);
-        if (bodyRenderer != null && bodyRenderer.sharedMaterial != null && bodyRenderer.sharedMaterial.HasProperty(colorPropId))
-        {
-            originalColor = bodyRenderer.sharedMaterial.GetColor(colorPropId);
-        }
         initialLocalRot = transform.localRotation;
         initialPos = transform.position;
+        RestoreVitals();
     }
 
-    public void OnHit(Vector3 attackerPos, float damage, float tiltAngle)
+    private void OnEnable()
+    {
+        Transform model = FighterView.Enemy(transform, bodyRenderer);
+        visual = new WeaponVisual(model);
+        visual.Pose(CombatController.FighterState.Idle, 0f, null, -1, 0f);
+        armor = model.GetComponentsInChildren<Renderer>();
+        hurtBody = GetComponentInChildren<CapsuleCollider>();
+        fade = new DefeatFade(armor);
+        mpb = new MaterialPropertyBlock();
+        colorPropId = Shader.PropertyToID(colorPropertyName);
+        if (Health <= 0f) fade.Begin();
+    }
+
+    internal void ReceiveStrike(Vector3 attacker, Vector3 contact, AttackData attack, bool light, MoveSequence sequence)
+    {
+        if (Health <= 0f) return;
+        if (sequence.BreaksArmor) Armor = Mathf.Max(0f, Armor - armorBreak);
+        float damage = attack.damage * (sequence.Name == "高伤慢速" ? strongDamageMultiplier : 1f);
+        damage *= Armor > 0f ? chipRatio : 1f;
+        if (light && Stacks > 0)
+        {
+            Stacks--;
+            damage += markDamage;
+        }
+        float before = Health;
+        Health = Mathf.Max(0f, before - damage);
+        numbers.Add(contact, before - Health, !light);
+        if (sequence.Name == "交替出拳") Stacks = markLayers;
+        if (sequence.Name == "击飞" && Armor <= 0f) airTime = 0.5f;
+        if (Health <= 0f)
+        {
+            BeginDefeat(attacker);
+            return;
+        }
+        OnHit(attacker, attack.knockbackTiltAngle, sequence.Name == "高位踢颅" ? kickRecoil : light ? lightRecoil : heavyRecoil);
+    }
+
+    private void BeginDefeat(Vector3 attacker)
+    {
+        Vector3 away = Vector3.ProjectOnPlane(transform.position - attacker, Vector3.up).normalized;
+        if (away.sqrMagnitude < .01f) away = transform.forward;
+        fallStart = transform.rotation;
+        fallEnd = Quaternion.AngleAxis(87f, Vector3.Cross(Vector3.up, away)) * facing;
+        fallStartY = transform.position.y;
+        deathTime = 0f;
+        Flash(false);
+        if (hurtBody) hurtBody.enabled = false;
+        fade.Begin();
+    }
+
+    private void TickDefeat()
+    {
+        deathTime += Time.deltaTime;
+        float fall = Mathf.SmoothStep(0f, 1f, deathTime / fallDuration);
+        transform.rotation = Quaternion.Slerp(fallStart, fallEnd, fall);
+        var position = transform.position;
+        position.y = Mathf.Lerp(fallStartY, initialPos.y + .13f, fall);
+        transform.position = position;
+        fade.SetOpacity(1f - Mathf.Clamp01((deathTime - fallDuration) / fadeDuration));
+    }
+
+    private void OnDisable() => fade?.Restore();
+
+    private void RestoreVitals()
+    {
+        numbers.Clear();
+        Health = maxHealth;
+        Armor = maxArmor;
+        Stacks = 0;
+        facing = initialLocalRot;
+        airTime = 0f;
+    }
+
+    private void TickMovement()
+    {
+        bool walking = Health > 0f && patrolRadius > 0f && patrolSpeed > 0f && airTime <= 0f;
+        Vector3 position = transform.position;
+        if (walking)
+        {
+            Vector3 centre = opponent && opponent.InEncounter ? opponent.transform.position : initialPos;
+            Vector3 radial = position - centre;
+            radial.y = 0f;
+            float distance = radial.magnitude;
+            Vector3 outward = distance > 0.001f ? radial / distance : Vector3.right;
+            float radius = opponent && opponent.InEncounter ? 1.45f : patrolRadius;
+            Vector3 tangent = Vector3.Cross(Vector3.up, outward);
+            Vector3 direction = (tangent + outward * Mathf.Clamp((radius - distance) * 3f, -3f, 3f)).normalized;
+            position += direction * (patrolSpeed * Time.deltaTime);
+            // The model faces local -Z in the imported enemy hierarchy.
+            facing = Quaternion.LookRotation(opponent && opponent.InEncounter ? outward : -direction);
+        }
+        airTime = Mathf.Max(0f, airTime - Time.deltaTime);
+        float t = airTime / 0.5f;
+        position.y = initialPos.y + 4f * t * (1f - t) * launchHeight;
+        transform.position = position;
+        visual.Pose(CombatController.FighterState.Idle, 0f, null, -1, walking ? patrolSpeed : 0f);
+    }
+
+    private void OnHit(Vector3 attackerPos, float tiltAngle, float boneAngle)
     {
         flashTimer = flashDuration;
-        ApplyColor(hitColor);
+        Flash(true);
 
         Vector3 pushDir = (transform.position - attackerPos);
         pushDir.y = 0f;
         if (pushDir.sqrMagnitude < 0.0001f) pushDir = transform.forward;
         pushDir.Normalize();
+        recoilDirection = pushDir;
+        recoilRemaining = recoilDuration;
+        recoilAngle = boneAngle;
+        visual.PoseRecoil(recoilDirection, recoilAngle);
 
         Vector3 tiltAxis = Vector3.Cross(Vector3.up, pushDir);
-        transform.localRotation = Quaternion.AngleAxis(tiltAngle, tiltAxis) * initialLocalRot;
+        transform.localRotation = Quaternion.AngleAxis(tiltAngle, tiltAxis) * facing;
     }
 
     public void ResetDummy()
     {
+        fade.Restore();
+        if (hurtBody) hurtBody.enabled = true;
+        RestoreVitals();
         transform.position = initialPos;
         transform.localRotation = initialLocalRot;
+        recoilRemaining = 0f;
+        visual.Pose(CombatController.FighterState.Idle, 0f, null, -1, 0f);
         flashTimer = 0f;
-        ApplyColor(originalColor);
+        Flash(false);
     }
 
     private void Update()
     {
+        if (Health <= 0f)
+        {
+            TickDefeat();
+            return;
+        }
+        TickMovement();
+        recoilRemaining = Mathf.Max(0f, recoilRemaining - Time.deltaTime);
+        if (recoilRemaining > 0f)
+            visual.PoseRecoil(recoilDirection, recoilAngle * Mathf.SmoothStep(0f, 1f, recoilRemaining / recoilDuration));
         if (flashTimer > 0f)
         {
             flashTimer -= Time.unscaledDeltaTime;
             if (flashTimer <= 0f)
-                ApplyColor(originalColor);
+                Flash(false);
         }
 
         transform.localRotation = Quaternion.Slerp(
             transform.localRotation,
-            initialLocalRot,
+            facing,
             1f - Mathf.Exp(-tiltRecoverSpeed * Time.deltaTime)
         );
     }
 
-    private void ApplyColor(Color c)
+    private void Flash(bool active)
     {
-        if (bodyRenderer == null) return;
-        bodyRenderer.GetPropertyBlock(mpb);
-        mpb.SetColor(colorPropId, c);
-        bodyRenderer.SetPropertyBlock(mpb);
+        mpb.SetColor(colorPropId, hitColor);
+        foreach (Renderer piece in armor)
+            piece.SetPropertyBlock(active ? mpb : null);
     }
 }
