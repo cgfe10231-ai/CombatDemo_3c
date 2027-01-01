@@ -3087,7 +3087,7 @@ MonoBehaviour:
   lightStartup: 0.09
   lightRecovery: 0.15
   heavyStartup: 0.126
-  heavyRecovery: 0.228
+  heavyRecovery: 0.28
   attackMoveScale: 0.8
   comboGrace: 0.28
   slowMultiplier: 1.5

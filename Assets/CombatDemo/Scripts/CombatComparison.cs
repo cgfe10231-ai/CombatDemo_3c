@@ -11,6 +11,10 @@ public static class CombatComparison
     {
         float now = Time.unscaledTime;
         CheckStopWindow();
+        Check(!DodgeController.CanContinueCombo(.149f, .30f), "dodge combo before halfway");
+        Check(DodgeController.CanContinueCombo(.15f, .30f), "dodge combo opens at halfway");
+        Check(DodgeController.CanContinueCombo(.299f, .30f), "dodge combo before end");
+        Check(!DodgeController.CanContinueCombo(.30f, .30f), "dodge combo closes at end");
         foreach (bool tuned in new[] { false, true })
         {
             var mode = tuned ? "Tuned" : "Raw";

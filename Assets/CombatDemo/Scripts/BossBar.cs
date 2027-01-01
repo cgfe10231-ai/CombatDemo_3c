@@ -15,6 +15,16 @@ internal static class BossBar
         Bar(new Rect(x, y + 16f, width, 6f), boss.MaxArmor > 0 ? boss.Armor / boss.MaxArmor : 0f, new Color(.82f,.65f,.32f));
     }
 
+    public static void DrawPlayer(float health, float maxHealth)
+    {
+        Rect area = VisibleArea();
+        float x = area.xMin + 20f;
+        float y = area.yMax - 105f;
+        GUI.Label(new Rect(x, y, 260f, 23f), health > 0f
+            ? $"玩家生命 {health:0}/{maxHealth:0}" : "战败 · 按 R 重试");
+        Bar(new Rect(x, y + 24f, 200f, 8f), health / maxHealth, new Color(.26f, .72f, .40f));
+    }
+
     // In the editor the zoomed Game view can crop the render target.
     internal static Rect VisibleArea()
     {

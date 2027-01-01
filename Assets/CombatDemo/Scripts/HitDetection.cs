@@ -26,8 +26,7 @@ internal sealed class HitDetection
             if (!col) continue;
             DummyTarget target = col.GetComponentInParent<DummyTarget>();
             if (!target || target.Health <= 0 || !hitThisSwing.Add(target)) continue;
-            target.ReceiveStrike(attackerPosition, center, currentAttack, light, sequence);
-            hitNewTarget = true;
+            hitNewTarget |= target.ReceiveStrike(attackerPosition, center, currentAttack, light, sequence);
         }
 
         if (hitNewTarget && HitFeedback.Instance != null)

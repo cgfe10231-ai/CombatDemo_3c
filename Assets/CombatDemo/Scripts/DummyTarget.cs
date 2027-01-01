@@ -21,6 +21,7 @@ public class DummyTarget : MonoBehaviour
     [SerializeField, Min(1)] private int markLayers = 5;
     [SerializeField, Min(0)] private float markDamage = 7f;
     [SerializeField, Min(0)] private float launchHeight = 0.8f;
+    [SerializeField, Min(0f), InspectorName("击飞后退距离（米）")] private float launchDistance = 1.35f;
     [Header("横移")]
     [SerializeField, Min(0)] private float patrolRadius = 0.5f;
     [SerializeField, Min(0)] private float patrolSpeed = 0.7f;
@@ -28,7 +29,16 @@ public class DummyTarget : MonoBehaviour
     public float Armor { get; private set; }
     public int Stacks { get; private set; }
     public float MaxHealth => maxHealth;
-    public float MaxArmor => maxArmor;
+    public float MaxArmor { get; private set; }
+    private BossSword sword;
+
+    internal void ConvertHealthToArmor(float ratio)
+    {
+        float amount = Health * ratio;
+        Health -= amount;
+        Armor += amount;
+        MaxArmor = Armor;
+    }
     [Header("倒地消失")]
     [SerializeField, Min(.05f)] private float fallDuration = .32f;
     [SerializeField, Min(.05f)] private float fadeDuration = 1.1f;
@@ -40,9 +50,23 @@ public class DummyTarget : MonoBehaviour
     private CapsuleCollider hurtBody;
     private DefeatFade fade;
     private CombatController opponent;
+    private const float LaunchDuration = .5f;
     private float airTime;
+    private Vector3 launchDirection;
+    internal bool IsAirborne => airTime > 0f;
     private Quaternion facing;
-    public void Track(CombatController player) => opponent = player;
+    public void Track(CombatController player)
+    {
+        opponent = player;
+        if (visual != null) BindSword();
+    }
+
+    private void BindSword()
+    {
+        if (!sword) sword = GetComponent<BossSword>();
+        if (!sword) sword = gameObject.AddComponent<BossSword>();
+        sword.Bind(this, opponent, visual);
+    }
     private WeaponVisual visual;
     private MaterialPropertyBlock mpb;
     private int colorPropId;
@@ -76,11 +100,13 @@ public class DummyTarget : MonoBehaviour
         mpb = new MaterialPropertyBlock();
         colorPropId = Shader.PropertyToID(colorPropertyName);
         if (Health <= 0f) fade.Begin();
+        if (opponent) BindSword();
     }
 
-    internal void ReceiveStrike(Vector3 attacker, Vector3 contact, AttackData attack, bool light, MoveSequence sequence)
+    internal bool ReceiveStrike(Vector3 attacker, Vector3 contact, AttackData attack, bool light, MoveSequence sequence)
     {
-        if (Health <= 0f) return;
+        if (Health <= 0f || (sword && sword.TryEvade())) return false;
+        bool hadArmor = Armor > 0f;
         if (sequence.BreaksArmor) Armor = Mathf.Max(0f, Armor - armorBreak);
         float damage = attack.damage * (sequence.Name == "高伤慢速" ? strongDamageMultiplier : 1f);
         damage *= Armor > 0f ? chipRatio : 1f;
@@ -93,13 +119,20 @@ public class DummyTarget : MonoBehaviour
         Health = Mathf.Max(0f, before - damage);
         numbers.Add(contact, before - Health, !light);
         if (sequence.Name == "交替出拳") Stacks = markLayers;
-        if (sequence.Name == "击飞" && Armor <= 0f) airTime = 0.5f;
         if (Health <= 0f)
         {
+            if (sword) sword.Defeat();
             BeginDefeat(attacker);
-            return;
+            return true;
         }
         OnHit(attacker, attack.knockbackTiltAngle, sequence.Name == "高位踢颅" ? kickRecoil : light ? lightRecoil : heavyRecoil);
+        if (sequence.Name == "击飞" && Armor <= 0f)
+        {
+            launchDirection = recoilDirection;
+            if (!IsAirborne) airTime = LaunchDuration;
+        }
+        if (hadArmor && Armor <= 0f && sword) sword.ArmorBroken();
+        return true;
     }
 
     private void BeginDefeat(Vector3 attacker)
@@ -132,7 +165,8 @@ public class DummyTarget : MonoBehaviour
     {
         numbers.Clear();
         Health = maxHealth;
-        Armor = maxArmor;
+        Armor = MaxArmor = maxArmor;
+        if (sword) sword.ResetCombat();
         Stacks = 0;
         facing = initialLocalRot;
         airTime = 0f;
@@ -140,7 +174,7 @@ public class DummyTarget : MonoBehaviour
 
     private void TickMovement()
     {
-        bool walking = Health > 0f && patrolRadius > 0f && patrolSpeed > 0f && airTime <= 0f;
+        bool walking = (!sword || !sword.OwnsMotion) && Health > 0f && patrolRadius > 0f && patrolSpeed > 0f && airTime <= 0f;
         Vector3 position = transform.position;
         if (walking)
         {
@@ -156,11 +190,14 @@ public class DummyTarget : MonoBehaviour
             // The model faces local -Z in the imported enemy hierarchy.
             facing = Quaternion.LookRotation(opponent && opponent.InEncounter ? outward : -direction);
         }
+        float before = airTime;
         airTime = Mathf.Max(0f, airTime - Time.deltaTime);
-        float t = airTime / 0.5f;
+        position += launchDirection * (launchDistance * (before - airTime) / LaunchDuration);
+        float t = airTime / LaunchDuration;
         position.y = initialPos.y + 4f * t * (1f - t) * launchHeight;
         transform.position = position;
-        visual.Pose(CombatController.FighterState.Idle, 0f, null, -1, walking ? patrolSpeed : 0f);
+        float speed = before > 0f ? 0f : walking ? patrolSpeed : sword ? sword.ApproachSpeed : 0f;
+        visual.Pose(CombatController.FighterState.Idle, 0f, null, -1, speed);
     }
 
     private void OnHit(Vector3 attackerPos, float tiltAngle, float boneAngle)
@@ -212,11 +249,13 @@ public class DummyTarget : MonoBehaviour
                 Flash(false);
         }
 
+        if (sword && sword.OwnsMotion) facing = sword.Facing;
         transform.localRotation = Quaternion.Slerp(
             transform.localRotation,
             facing,
             1f - Mathf.Exp(-tiltRecoverSpeed * Time.deltaTime)
         );
+        if (sword) sword.DrawPose();
     }
 
     private void Flash(bool active)

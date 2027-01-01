@@ -43,6 +43,12 @@ internal sealed class WeaponVisual
         float step = Mathf.Sin(phase);
         float extension = attack == null ? 0f : Extension(attack, time);
         bool heavy = index == AttackController.HeavyIndex;
+        float wristReach = extension;
+        if (heavy && attack != null)
+        {
+            wristReach = HeavyReach(attack, time);
+            extension = Mathf.Max(0f, wristReach);
+        }
         float side = heavy ? 1f : -1f;
         float load = attack != null && time < attack.startupDuration
             ? Mathf.Sin(Mathf.PI * time / Mathf.Max(.001f, attack.startupDuration)) : 0f;
@@ -52,9 +58,50 @@ internal sealed class WeaponVisual
         spine.localRotation = Quaternion.Euler(4f * load + 20f * extension,
             side * (7f * load - 19f * extension), side * 3f * extension);
         Punch(leftArm, -1f, index == 0 ? extension : 0f);
-        Punch(rightArm, 1f, heavy ? extension : 0f);
+        Punch(rightArm, 1f, heavy ? wristReach : 0f);
         Step(leftLeg, -1f, step, moving ? Mathf.Max(0f, Mathf.Cos(phase)) : 0f);
         Step(rightLeg, 1f, -step, moving ? Mathf.Max(0f, -Mathf.Cos(phase)) : 0f);
+    }
+
+    internal void PoseStagger(Vector3 away, float weight, float progress)
+    {
+        Vector3 recoil = frame.InverseTransformDirection(away);
+        pelvis.localPosition = Vector3.up * .85f + new Vector3(recoil.x * .11f, -.14f, recoil.z * .12f) * weight;
+        pelvis.localRotation = Quaternion.Euler(0f, -recoil.x * 14f * weight, 0f);
+        PoseRecoil(away, 32f * weight);
+        Vector3 retreat = Vector3.ProjectOnPlane(recoil, Vector3.up).normalized;
+        float leftStep = Mathf.Clamp01(progress / .44f);
+        float rightStep = Mathf.Clamp01((progress - .44f) / .44f);
+        float settle = Mathf.SmoothStep(0f, 1f, (progress - .82f) / .18f);
+        RecoverFoot(leftLeg, -1f, retreat, leftStep, settle);
+        RecoverFoot(rightLeg, 1f, retreat, rightStep, settle);
+    }
+
+    private void RecoverFoot(TwoBoneDriver leg, float side, Vector3 retreat, float step, float settle)
+    {
+        float travel = Mathf.SmoothStep(-.13f, .19f, step) * Mathf.Sin(step * Mathf.PI * .5f);
+        float lift = Mathf.Sin(Mathf.PI * step) * .12f;
+        Vector3 ankle = new Vector3(side * .14f, .07f + lift * (1f - settle), -side * .09f);
+        ankle += retreat * (travel * (1f - settle));
+        leg.Solve(frame, ankle, new Vector3(side * .2f, .46f, .48f), Quaternion.identity);
+    }
+
+    internal void DrawSwordArm(Vector3 direction, float extension, Vector3 lift,
+        float turn, float load, float drive, bool plantFeet)
+    {
+        if (plantFeet)
+        {
+            pelvis.localPosition = new Vector3(-turn * .12f, .85f - .23f * load - .08f * drive,
+                .21f * drive - .10f * load);
+            pelvis.localRotation = Quaternion.Euler(0f, turn * 34f, -turn * 6f);
+            spine.localRotation = Quaternion.Euler(24f * drive - 15f * load, turn * 54f, -turn * 15f);
+            Step(leftLeg, -1f, 1.6f * drive + .40f * load, 0f);
+            Step(rightLeg, 1f, -1.2f * load, 0f);
+            Punch(leftArm, -1f, .3f * drive);
+        }
+        Vector3 local = frame.InverseTransformDirection(direction);
+        Vector3 wrist = new Vector3(.19f, 1.35f, .24f) + local * extension + lift;
+        rightArm.Solve(frame, wrist, new Vector3(.42f, 1.06f, -.22f), Quaternion.identity);
     }
 
     private void PoseHighKick(AttackData attack, float time)
@@ -116,7 +163,7 @@ internal sealed class WeaponVisual
 
     private void Punch(TwoBoneDriver arm, float side, float t)
     {
-        Vector3 wrist = Vector3.Lerp(new Vector3(side * 0.19f, 1.40f, 0.24f),
+        Vector3 wrist = Vector3.LerpUnclamped(new Vector3(side * 0.19f, 1.40f, 0.24f),
             new Vector3(side * 0.10f, 1.44f, 0.67f), t);
         arm.Solve(frame, wrist, new Vector3(side * 0.34f, 1.07f, -0.40f), Quaternion.Euler(-90f, 0f, 0f));
     }
@@ -125,6 +172,22 @@ internal sealed class WeaponVisual
     {
         leg.Solve(frame, new Vector3(side * 0.14f, 0.07f + lift * 0.065f, step * 0.18f - side * 0.09f),
             new Vector3(side * 0.14f, 0.47f, 0.48f), Quaternion.identity);
+    }
+
+    private static float HeavyReach(AttackData attack, float time)
+    {
+        const float chamber = .25f;
+        const float drawBack = -.09f;
+        if (time < attack.startupDuration)
+        {
+            float t = time / attack.startupDuration;
+            if (t < chamber) return Mathf.SmoothStep(0f, drawBack, t / chamber);
+            float remaining = (1f - t) / (1f - chamber);
+            return 1f - (1f - drawBack) * remaining * remaining * remaining;
+        }
+        float recovery = Mathf.Clamp01((time - attack.startupDuration - attack.activeDuration)
+            / Mathf.Max(.001f, attack.recoveryDuration));
+        return (1f - recovery) * (1f - recovery);
     }
 
     internal static float Extension(AttackData attack, float time)

@@ -4,7 +4,7 @@ using UnityEngine;
 [RequireComponent(typeof(CharacterController))]
 public class CombatController : MonoBehaviour
 {
-    public enum FighterState { Idle, Attack, Dodge }
+    public enum FighterState { Idle, Attack, Dodge, Stagger, Defeated }
 
     [Header("两套对比配置（F1 运行时切换）")]
     [SerializeField] private AttackData[] rawCombo;
@@ -63,6 +63,49 @@ public class CombatController : MonoBehaviour
     private float CurrentBufferWindow => useTunedMode ? tunedBufferWindow : 0f;
     private AttackData[] ActiveCombo => useTunedMode ? tunedCombo : rawCombo;
 
+    [SerializeField, Min(1f)] private float maxPlayerHealth = 100f;
+    private float playerHealth, staggerDuration, staggerSpeed;
+    private Vector3 staggerDirection;
+    internal bool CanFight => playerHealth > 0f;
+    internal bool IsDodging => state == FighterState.Dodge;
+
+    internal void ReceiveBossHit(float damage, Vector3 away, float lockTime, float speed)
+    {
+        if (!CanFight) return;
+        playerHealth = Mathf.Max(0f, playerHealth - damage);
+        if (lockTime <= 0f && CanFight) return;
+        ClearPlayerAction();
+        state = CanFight ? FighterState.Stagger : FighterState.Defeated;
+        staggerDuration = lockTime;
+        staggerSpeed = speed;
+        staggerDirection = away;
+        visual.PoseStagger(away, 1f, 0f);
+    }
+
+    private void ClearPlayerAction()
+    {
+        ForceReturnToIdle();
+        sequence.Clear();
+        input.ClearAttack();
+        input.ClearDodge();
+        pendingStopTurn = false;
+    }
+
+    private void UpdateStagger()
+    {
+        float dt = Time.deltaTime;
+        float previous = Mathf.Clamp01(stateTimer / staggerDuration);
+        stateTimer += dt;
+        float progress = Mathf.Clamp01(stateTimer / staggerDuration);
+        if (dt > 0f)
+        {
+            float distance = staggerSpeed * staggerDuration * (progress - previous) * (2f - previous - progress);
+            motor.Move(staggerDirection * (distance / dt), gravity);
+        }
+        visual.PoseStagger(staggerDirection, 1f - progress, progress);
+        if (stateTimer >= staggerDuration) ForceReturnToIdle();
+    }
+
     private Transform strikeBone;
     private bool IsKick => state == FighterState.Attack && sequence.Name == "高位踢颅";
 
@@ -75,6 +118,7 @@ public class CombatController : MonoBehaviour
         input.ClearDodge();
         if (!boss && resetTargets != null && resetTargets.Length > 0) boss = resetTargets[0];
         
+        playerHealth = maxPlayerHealth;
         motor = new CharacterMotor(GetComponent<CharacterController>());
         if (boss)
         {
@@ -96,12 +140,19 @@ public class CombatController : MonoBehaviour
             input.ClearDodge();
             sequence.Clear();
             useTunedMode = !useTunedMode;
-            ForceReturnToIdle();
+            if (CanFight && state != FighterState.Stagger) ForceReturnToIdle();
             lastTriggerNote = useTunedMode ? "Switched -> TUNED" : "Switched -> RAW";
         }
         if (input.Reset)
         {
             ResetDemoScene();
+        }
+
+        if (!CanFight) return;
+        if (state == FighterState.Stagger)
+        {
+            UpdateStagger();
+            return;
         }
 
         Vector3 moveInput = input.ReadMoveInput();
@@ -260,7 +311,8 @@ public class CombatController : MonoBehaviour
         currentAttack = null;
         comboIndex = -1;
 
-        sequence.Clear();
+        if (state != FighterState.Attack && Time.time - lastEnd > comboGrace) sequence.Clear();
+        lastEnd = float.NegativeInfinity;
         state = FighterState.Dodge;
         stateTimer = 0f;
         motor.Face(dodge.Begin(moveInput, transform));
@@ -270,6 +322,8 @@ public class CombatController : MonoBehaviour
     {
         if (input.HasAttack(CurrentBufferWindow))
         {
+            // Inputs are consumed immediately during a dodge, before its timer advances.
+            if (!DodgeController.CanContinueCombo(stateTimer, dodgeDuration)) sequence.Clear();
             StartBufferedAttack(moveInput);
             return moveInput * (moveSpeed * attackMoveScale);
         }
@@ -282,6 +336,7 @@ public class CombatController : MonoBehaviour
             : Vector3.zero;
         if (stateTimer >= dodgeDuration)
         {
+            sequence.Clear();
             ForceReturnToIdle();
         }
         return velocity;
@@ -299,6 +354,7 @@ public class CombatController : MonoBehaviour
     {
         ForceReturnToIdle();
         sequence.Clear();
+        playerHealth = maxPlayerHealth;
         reset.Restore(motor, resetTargets);
         if (boss) motor.BindOpponent(boss);
         input.ClearAttack();
@@ -309,7 +365,11 @@ public class CombatController : MonoBehaviour
     private void OnGUI()
     {
         if (sequence != null) MoveListHUD.Draw(sequence.Display);
-        if (InEncounter) BossBar.Draw(boss);
+        if (InEncounter)
+        {
+            BossBar.Draw(boss);
+            BossBar.DrawPlayer(playerHealth, maxPlayerHealth);
+        }
         CombatDebugHUD.Draw(showDebugHUD, state, currentAttack, stateTimer, useTunedMode, CurrentBufferWindow, lastTriggerNote, sequence.Interruptible, sequence.Keys.Length < 5);
     }
     private void OnDrawGizmos() => CombatDebugGizmos.Draw(strikeBone, state, currentAttack, stateTimer);
