@@ -5,7 +5,7 @@ using UnityEngine;
 internal sealed class MoveSequence
 {
     [Serializable] private class Table { public Row[] 出招表; }
-    [Serializable] private class Row { public string 招式, 输入; public bool 可破防; }
+    [Serializable] private class Row { public string 招式, 输入, 效果; public bool 可破防; }
 
     private readonly Row[] rows;
     public string Display { get; }
@@ -17,7 +17,8 @@ internal sealed class MoveSequence
     public MoveSequence(TextAsset asset)
     {
         rows = JsonUtility.FromJson<Table>(asset.text).出招表;
-        Display = string.Join("\n", Array.ConvertAll(rows, row => row.招式 + "   " + row.输入));
+        Display = string.Join("\n", Array.ConvertAll(rows, row => row.招式 + "   " + row.输入
+            + (string.IsNullOrEmpty(row.效果) ? "" : "\n  " + row.效果)));
         foreach (Row row in rows) row.输入 = row.输入.Replace(" ", "");
     }
 

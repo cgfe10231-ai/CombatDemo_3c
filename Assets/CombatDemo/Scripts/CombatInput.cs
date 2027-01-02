@@ -7,6 +7,7 @@ internal sealed class CombatInput
     private readonly Queue<(bool heavy, float time, Vector3 cursor, int directionVersion)> presses = new Queue<(bool, float, Vector3, int)>();
     private float lastDodgePressTime = -99f;
     public bool SwitchMode => Input.GetKeyDown(KeyCode.F1);
+    public bool ToggleRecordingView => Input.GetKeyDown(KeyCode.F2);
     public bool Reset => Input.GetKeyDown(KeyCode.R);
 
     public bool HasAttack(float window)

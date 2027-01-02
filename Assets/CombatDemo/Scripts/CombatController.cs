@@ -26,6 +26,7 @@ public class CombatController : MonoBehaviour
     [SerializeField] private Transform weaponPivot;
     [SerializeField] private DummyTarget[] resetTargets;
     [SerializeField] private bool showDebugHUD = true;
+    private bool recordingView;
     [Header("轻击 · 左键 / 左拳（秒）")]
     [SerializeField, Min(0)] private float lightStartup = 0.117f;
     [SerializeField, Min(0)] private float lightRecovery = 0.20f;
@@ -33,6 +34,16 @@ public class CombatController : MonoBehaviour
     [SerializeField, Min(0)] private float heavyStartup = 0.126f;
     [SerializeField, Min(0)] private float heavyRecovery = 0.228f;
     [SerializeField, Range(0f, 1f), InspectorName("出拳时移动速度比例")] private float attackMoveScale = 0.8f;
+    [Header("Tuned · 基础伤害")]
+    [SerializeField, Min(0), InspectorName("轻击")] private float lightDamage = 13f;
+    [SerializeField, Min(0), InspectorName("重击")] private float heavyDamage = 26f;
+    [Header("Tuned · 按出招表顺序排列的末击伤害")]
+    [SerializeField, Min(0), InspectorName("普通攻击 · 轻")] private float normalFinishDamage = 16f;
+    [SerializeField, Min(0), InspectorName("特殊攻击 · 重")] private float armorBreakFinishDamage = 28f;
+    [SerializeField, Min(0), InspectorName("击飞 · 轻")] private float launchFinishDamage = 20f;
+    [SerializeField, Min(0), InspectorName("高伤慢速 · 重")] private float strongFinishDamage = 48f;
+    [SerializeField, Min(0), InspectorName("交替出拳 · 重")] private float alternateFinishDamage = 26f;
+    [SerializeField, Min(0), InspectorName("高位踢颅 · 轻键收尾")] private float kickFinishDamage = 28f;
     [Header("连招")]
     [SerializeField, Min(0)] private float comboGrace = 0.28f;
     [SerializeField, Min(1), InspectorName("高伤慢速招式 · 前后摇倍率")] private float slowMultiplier = 1.5f;
@@ -40,6 +51,7 @@ public class CombatController : MonoBehaviour
     [SerializeField, InspectorName("Boss 血条显示距离（米）"), Min(0.1f)] private float encounterRadius = 5f;
     public bool InEncounter => boss && boss.Health > 0f &&
         (boss.transform.position - transform.position).sqrMagnitude <= encounterRadius * encounterRadius;
+    internal Transform EncounterTarget => InEncounter ? boss.transform : null;
     [Header("出拳瞄准")]
     [SerializeField, Range(0f, 180f)] private float aimCone = 120f;
     [SerializeField, Range(0f, 30f)] private float assistAngle = 12f;
@@ -133,6 +145,7 @@ public class CombatController : MonoBehaviour
     {
         // 热键：F1 切换 Raw/Tuned，R 键一键重置位置和木桩（录视频神器）
         HitFeedback feedback = HitFeedback.Instance;
+        if (input.ToggleRecordingView) recordingView = !recordingView;
         if ((input.SwitchMode || input.Reset) && feedback) feedback.ReleaseStop();
         if (input.SwitchMode)
         {
@@ -227,6 +240,7 @@ public class CombatController : MonoBehaviour
         var source = combo[comboIndex];
         strike.Configure(source, combo[0], heavy ? heavyStartup : lightStartup, heavy ? heavyRecovery : lightRecovery,
             sequence.Name == "高伤慢速" ? slowMultiplier : 1f);
+        if (useTunedMode) strike.damage = TunedDamage(heavy);
         currentAttack = strike;
         lastTriggerNote = sequence.Keys + " " + sequence.Name;
         state = FighterState.Attack;
@@ -240,6 +254,20 @@ public class CombatController : MonoBehaviour
         hits.Clear();
 
         if (useCursor) AimStrike(cursor);
+    }
+
+    private float TunedDamage(bool heavy)
+    {
+        switch (sequence.Name)
+        {
+            case "普通攻击": return normalFinishDamage;
+            case "特殊攻击": return armorBreakFinishDamage;
+            case "击飞": return launchFinishDamage;
+            case "高伤慢速": return strongFinishDamage;
+            case "交替出拳": return alternateFinishDamage;
+            case "高位踢颅": return kickFinishDamage;
+            default: return heavy ? heavyDamage : lightDamage;
+        }
     }
 
     private void AimStrike(Vector3 cursor)
@@ -273,7 +301,8 @@ public class CombatController : MonoBehaviour
         {
             visual.Pose(state, Mathf.Min(stateTimer, activeEnd), currentAttack, comboIndex, speed, IsKick, dodgeDuration, false);
             Physics.SyncTransforms();
-            hits.Check(strikeBone, transform.position, currentAttack, enemyLayer, comboIndex == 0, sequence);
+            hits.Check(strikeBone, transform.position, currentAttack, enemyLayer, comboIndex == 0, sequence,
+                useTunedMode);
             if (HitFeedback.Instance && HitFeedback.Instance.Frozen) return;
         }
         // 2. 闪避 Cancel 窗口（优先级高于派生连击）
@@ -362,15 +391,29 @@ public class CombatController : MonoBehaviour
         lastTriggerNote = "Scene Reset";
     }
     private void OnDestroy() { if (strike) Destroy(strike); }
+#if UNITY_EDITOR
+    public static bool GameViewOwnsHud { get; set; }
+#endif
+
     private void OnGUI()
     {
-        if (sequence != null) MoveListHUD.Draw(sequence.Display);
-        if (InEncounter)
-        {
-            BossBar.Draw(boss);
-            BossBar.DrawPlayer(playerHealth, maxPlayerHealth);
-        }
-        CombatDebugHUD.Draw(showDebugHUD, state, currentAttack, stateTimer, useTunedMode, CurrentBufferWindow, lastTriggerNote, sequence.Interruptible, sequence.Keys.Length < 5);
+#if UNITY_EDITOR
+        if (GameViewOwnsHud) return;
+#endif
+        DrawCombatHud(new Rect(0f, 0f, Screen.width, Screen.height));
     }
-    private void OnDrawGizmos() => CombatDebugGizmos.Draw(strikeBone, state, currentAttack, stateTimer);
+
+    public void DrawCombatHud(Rect area)
+    {
+        if (sequence == null || area.width < 80f || area.height < 80f) return;
+        MoveListHUD.Draw(sequence.Display, area);
+        BossBar.DrawPlayer(playerHealth, maxPlayerHealth, area);
+        if (InEncounter) BossBar.Draw(boss, area);
+        CombatDebugHUD.Draw(showDebugHUD && !recordingView, state, currentAttack, stateTimer, useTunedMode, CurrentBufferWindow,
+            lastTriggerNote, sequence.Interruptible, sequence.Keys.Length < 5, area);
+    }
+    private void OnDrawGizmos()
+    {
+        if (!recordingView) CombatDebugGizmos.Draw(strikeBone, state, currentAttack, stateTimer);
+    }
 }

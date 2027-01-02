@@ -27,6 +27,7 @@ public class DummyTarget : MonoBehaviour
     [SerializeField, Min(0)] private float patrolSpeed = 0.7f;
     public float Health { get; private set; }
     public float Armor { get; private set; }
+    public float ConvertedArmor { get; private set; }
     public int Stacks { get; private set; }
     public float MaxHealth => maxHealth;
     public float MaxArmor { get; private set; }
@@ -37,6 +38,7 @@ public class DummyTarget : MonoBehaviour
         float amount = Health * ratio;
         Health -= amount;
         Armor += amount;
+        ConvertedArmor += amount;
         MaxArmor = Armor;
     }
     [Header("倒地消失")]
@@ -103,12 +105,17 @@ public class DummyTarget : MonoBehaviour
         if (opponent) BindSword();
     }
 
-    internal bool ReceiveStrike(Vector3 attacker, Vector3 contact, AttackData attack, bool light, MoveSequence sequence)
+    internal bool ReceiveStrike(Vector3 attacker, Vector3 contact, AttackData attack, bool light,
+        MoveSequence sequence, bool usesTunedDamage)
     {
         if (Health <= 0f || (sword && sword.TryEvade())) return false;
         bool hadArmor = Armor > 0f;
-        if (sequence.BreaksArmor) Armor = Mathf.Max(0f, Armor - armorBreak);
-        float damage = attack.damage * (sequence.Name == "高伤慢速" ? strongDamageMultiplier : 1f);
+        if (sequence.BreaksArmor)
+        {
+            Armor = Mathf.Max(0f, Armor - armorBreak);
+            ConvertedArmor = Mathf.Max(0f, ConvertedArmor - armorBreak);
+        }
+        float damage = attack.damage * (!usesTunedDamage && sequence.Name == "高伤慢速" ? strongDamageMultiplier : 1f);
         damage *= Armor > 0f ? chipRatio : 1f;
         if (light && Stacks > 0)
         {
@@ -166,6 +173,7 @@ public class DummyTarget : MonoBehaviour
         numbers.Clear();
         Health = maxHealth;
         Armor = MaxArmor = maxArmor;
+        ConvertedArmor = 0f;
         if (sword) sword.ResetCombat();
         Stacks = 0;
         facing = initialLocalRot;

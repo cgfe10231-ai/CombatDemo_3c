@@ -3,17 +3,22 @@ using UnityEngine;
 
 internal static class MoveListHUD
 {
-    public static void Draw(string rows)
+    public static void Draw(string rows, Rect area)
     {
-        Rect area = BossBar.VisibleArea();
         var style = new GUIStyle(GUI.skin.box)
         {
             alignment = TextAnchor.UpperLeft,
             fontSize = 15,
+            wordWrap = true,
             padding = new RectOffset(10, 10, 7, 7)
         };
         var content = new GUIContent("出招表    左键轻 · 右键重\n" + rows);
-        Vector2 size = style.CalcSize(content);
-        GUI.Box(new Rect(area.xMax - size.x - 12, area.yMin + 12, size.x, size.y), content, style);
+        float width = Mathf.Min(style.CalcSize(content).x, area.width * .54f - 12f);
+        float height = style.CalcHeight(content, width);
+        Rect panel = new Rect(area.xMax - width - 12, area.yMin + 12, width, height);
+        CombatHudPanel.DrawBackground(panel);
+        style.normal.background = null;
+        style.normal.textColor = Color.white;
+        GUI.Label(panel, content, style);
     }
 }

@@ -4009,6 +4009,10 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   shakePivot: {fileID: 546246624}
+  lightHitClip: {fileID: 8300000, guid: ebe46910265b40899fb37d4f58eca478, type: 3}
+  heavyHitClip: {fileID: 8300000, guid: 629235417ea54cbaad815125a537d0dc, type: 3}
+  armorHitClip: {fileID: 8300000, guid: 2c44a19aeb214f7aa33a75ec47ddc3ef, type: 3}
+  armorBreakClip: {fileID: 8300000, guid: 88e38d9b9ec0448dacb8c245eacb50c0, type: 3}
 --- !u!4 &1959790480
 Transform:
   m_ObjectHideFlags: 0
